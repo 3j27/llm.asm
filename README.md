@@ -5,6 +5,8 @@ Zero C, zero C++, zero Rust, zero libc, zero libm, zero runtime dependencies.
 
 Assembled directly with `nasm` and linked with `ld`. Every math kernel (`expf`, `sincosf`, `RMSNorm`, `RoPE`, `SiLU`, `Softmax`), AVX2+FMA+F16C GEMM/GEMV engine, BPE tokenizer, `clone()`/`futex()` thread pool, bare-metal SMP kernel, analytical backward pass, AdamW optimizer, and live Unicode Braille TUI is hand-written x86-64 assembly (`17,252` lines total across all three projects).
 
+A complete **AArch64/NEON port of the Phase 1 inference engine** lives in [`arm64/`](arm64/) — also 100% pure hand-written assembly (GAS syntax), running `Qwen3-0.6B` natively on Apple Silicon with bit-identical, thread-count-invariant outputs.
+
 ## The Trilogy
 
 | Project | Binary | Size | Deps | Key Numbers |
@@ -12,6 +14,10 @@ Assembled directly with `nasm` and linked with `ld`. Every math kernel (`expf`, 
 | **[01-qwen3-inference/](01-qwen3-inference/)** | `build/asm-llm` | **14,712 B** *(14,008 B `FAST_Q8=0`)* | **0** | Static Linux ELF running `Qwen/Qwen3-0.6B` (Q8_0, built-in BPE tokenizer, GQA + QK-Norm + RoPE + SwiGLU, single-shot & `--chat` multi-turn KV-cache REPL). **`FAST_Q8=1` (default):** **126.8 tok/s** decode at 40T (**20.7 tok/s** at 1T), **+18% to +36% faster than `llama.cpp` CPU (`Q8_0`) across 1..40T**, **`0.99965`** cosine & **64/64** exact greedy tokens vs PyTorch FP32. |
 | **[02-baremetal-os/](02-baremetal-os/)** | `build/asm-llm-os.elf` | **24,252 B** *(23,612 B `FAST_Q8=0`)* | **0** | Bootable bare-metal `Qwen3-0.6B` OS with no Linux or Windows. Multiboot 1 -> Long Mode -> AVX2/FMA/F16C -> ACPI/APIC SMP -> VGA + PS/2 + COM1 multi-turn KV-cache chat (`/clear`, `/think`, `/bench`). **74–94 ms** boot, **134.9 tok/s** KVM EPYC (**23.7 tok/s** 1 vCPU, **136.6 tok/s** peak), **55.4 tok/s** live on Proxmox Xeon E5-2670 v3 with **0 GB** disk. |
 | **[03-minigpt-train/](03-minigpt-train/)** | `build/asm-gpt-train` | **32,944 B** | **0** | From-scratch FP32 Mini-GPT trainer and sampler. Register-blocked `6x16` AVX2+FMA SGEMM, full analytical backward pass (**`1.0000000000`** cosine across all 21 gradient tensors vs PyTorch CPU), decoupled AdamW, **27,662 train tok/s**, live 80x24 Braille TUI, `val_loss 4.19 -> 1.51` on TinyShakespeare in 4 min. |
+
+### Apple Silicon (`arm64/`): the same engine, pure NEON assembly
+
+The complete Phase 1 engine is also ported to **AArch64** as 100% pure hand-written GAS-syntax assembly (`arm64/*.s`, 5,272 lines): NEON `sdot` INT8 GEMV, FP32 kernels, Fibonacci-hashed BPE tokenizer, raw Darwin BSD syscalls (`svc #0x80`, no libc/libm; `pthread_create`/`join`/`nanosleep` only for thread lifecycle), plain `ld`-linked Mach-O. Same CLI, same `.asmbin` format, same chat template, bit-exact deterministic across 1..24 threads. `make arm64 arm64-f0`.
 
 ---
 
@@ -30,6 +36,20 @@ Measured on the same machine (**AMD EPYC 7642**, 47C online, 256 MiB L3, DDR4, C
 | **40** | 98.50 tok/s | 105.08 tok/s | **125.86 tok/s** *(peak 126.81)* | **1.20x (+19.8%)** | — |
 
 *(Note: `llama.cpp` uses batched GEMM for prompt prefill `pp34`, whereas `llm.asm` runs token-by-token GEMV. For autoregressive decode `tg64`, `llm.asm` (`FAST_Q8=1`) combines INT8xINT8 AVX2 `vpmaddubsw`/`vpmaddwd`, `.asmbin` v2 FP16 block scales (`F16C vcvtph2ps`), monotonic next-row prefetch, contiguous head-major KV-cache, and parallel GQA attention — beating `llama.cpp` by +18%..+36% across 1..40 threads while producing bit-exact deterministic outputs across all thread counts. The bare-metal OS gains another ~10% from 2 MiB huge-page identity mapping.)*
+
+## Apple Silicon Decode Benchmark: `arm64/` NEON Port (`Apple M2 Ultra`, 24 cores: 16P + 8E)
+
+Same model (`Qwen3-0.6B Q8_0` `.asmbin` v2), same prompt (25 prompt tokens via the Qwen3 chat template / `64` generated tokens), `3`-run average, greedy:
+
+| Threads | `FAST_Q8=1` (NEON `sdot`) decode | `FAST_Q8=1` prefill | `FAST_Q8=0` (exact FP32 act) decode |
+|---:|---:|---:|---:|
+| **1** | 71.1 tok/s | 63.5 tok/s | 13.4 tok/s |
+| **4** | **160.2 tok/s** | **225.4 tok/s** | 48.1 tok/s |
+| **8** | **163.8 tok/s** *(peak)* | 228.9 tok/s | 72.8 tok/s |
+| **16** | 43.5 tok/s | 58.1 tok/s | 41.1 tok/s |
+| **24** | 40.3 tok/s | 42.0 tok/s | — |
+
+*(The cliff at 16+ threads is the big.LITTLE straggler effect: per-token barriers wait for the slowest worker, and beyond ~8 threads macOS places workers on Efficiency cores whose per-core throughput is ~3x lower. Sweet spot on Apple Silicon is 4-8 threads. Outputs are bit-identical at every thread count.)*
 
 ---
 
@@ -98,6 +118,18 @@ make inference FAST_Q8=1
 
 Full step-by-step setup, model download, CLI flags, and benchmarks: **[01-qwen3-inference/README.md](01-qwen3-inference/README.md)**.
 
+### 1b. Run the Same Engine Natively on Apple Silicon (`arm64/`)
+
+```bash
+# NEON sdot build (default FAST_Q8=1) + kernel unit tests:
+make arm64
+./build/asm-llm-arm64 -m models/qwen3-0.6b-q8_0.asmbin -p "Explain how a CPU cache works in 3 concise sentences." -n 128 -t 8
+# Exact-FP32-activation variant (FAST_Q8=0, legacy KV layout) under build/f0/:
+make arm64-f0 && python3 scripts/test_math.py build/f0/test_math-arm64
+# Both modes + unit tests + line counts:
+make arm64-check
+```
+
 ### 2. Boot Bare-Metal Qwen3-0.6B OS in 24 KB (`02-baremetal-os/`)
 
 ```bash
@@ -128,7 +160,7 @@ Full training, live Braille TUI, checkpoint chat loop, and PyTorch gradient chec
 ```text
 llm.asm/
 ├── LICENSE                        # MIT License
-├── Makefile                       # Single build file: inference, os, os-iso, train, all, check
+├── Makefile                       # Single build file: inference, os, os-iso, train, arm64, all, check
 ├── README.md                      # You are here
 ├── assets/
 │   ├── baremetal-vga.png          # QEMU KVM 80x25 VGA text-mode capture (EPYC 7642, 16 cores)
@@ -141,6 +173,17 @@ llm.asm/
 │   ├── threads.asm                # Zero-libc Linux clone() + hybrid spin/futex thread pool (matmul + GQA attn)
 │   ├── tokenizer.asm              # Fibonacci-hashed BPE encoder, UTF-8 decoder, Qwen3 chat template
 │   └── transformer.asm            # Full 28-layer Qwen3 forward pass (v1/v2 auto-detect, contiguous KV, parallel GQA)
+├── arm64/                         # AArch64/NEON port of the full Phase 1 engine (GAS syntax, 5,272 lines)
+│   ├── constants.inc              # Darwin BSD syscalls, Mach-O sections, .asmbin header, context offsets
+│   ├── syscalls.s                 # Raw Darwin syscalls (svc #0x80) + string/number formatting helpers
+│   ├── math.s                     # NEON expf, sincosf, FP64 RoPE, RMSNorm, Softmax, SiLU, argmax, top-p
+│   ├── matmul.s                   # FAST_Q8=1 NEON sdot INT8 GEMV & FAST_Q8=0 Q8_0xFP32 (per-thread stack scratch)
+│   ├── threads.s                  # Spin+nanosleep barrier pool over libSystem pthread_create/join (matmul + GQA attn)
+│   ├── tokenizer.s                # Fibonacci-hashed BPE encoder, UTF-8 decoder, Qwen3 chat template (port)
+│   ├── transformer.s              # 28-layer Qwen3 forward pass (contiguous head-major KV, parallel GQA, -DDBG_STAGE dumps)
+│   ├── main.s                     # CLI, .asmbin loader, tokenizer wiring, greedy/top-p sampling, --chat REPL
+│   ├── test_math.s                # Standalone arm64 kernel unit-test harness (same stdin/stdout protocol)
+│   └── test_softmax.s             # Softmax scalar-tail edge-case harness (n = 1, 5, 12 vs NumPy)
 ├── 01-qwen3-inference/            # Phase 1: 14 KB static Linux ELF inference engine + --chat (1,251 lines)
 │   ├── README.md
 │   ├── main.asm
@@ -165,10 +208,11 @@ llm.asm/
 └── scripts/
     ├── export_weights.py          # Offline HuggingFace Qwen3-0.6B -> .asmbin (Q8_0) converter
     ├── mkiso.sh                   # Bootable BIOS+UEFI hybrid GRUB Multiboot 1 ISO builder
-    ├── test_math.py               # Automated SIMD & math kernel unit test driver
+    ├── test_math.py               # Automated SIMD & math kernel unit test driver (x86 + arm64 binaries)
     ├── verify_ref.py              # Independent NumPy Q8_0 + PyTorch FP32 parity harness
     ├── verify_os.py               # Phase 2 parity, SMP determinism, KVM benchmark & VGA capture suite
-    └── verify_train_ref.py        # Phase 3 per-tensor PyTorch CPU grad-check & AdamW trajectory suite
+    ├── verify_train_ref.py        # Phase 3 per-tensor PyTorch CPU grad-check & AdamW trajectory suite
+    └── dbg_stages.py              # arm64 -DDBG_STAGE forward-pass stage-by-stage vs NumPy comparison
 ```
 
 ---
@@ -183,6 +227,7 @@ llm.asm/
 - **Phase 1 & 3 runtime:** Any Linux x86-64 kernel. Zero shared libraries (`readelf -d` reports no dynamic section).
 - **Phase 2 runtime (optional):** `qemu-system-x86_64` with KVM, or any x86-64 hypervisor/bare-metal machine (Proxmox VE, VirtualBox, real hardware). Building bootable ISOs uses `grub-mkrescue` (`grub-pc-bin`, `grub-efi-amd64-bin`, `mtools`, `xorriso`).
 - **Offline tooling (optional):** `python3` + `numpy` only for one-time `Qwen3-0.6B` `.asmbin` export and reference verification (`torch` + `transformers` only if running PyTorch parity checks).
+- **Apple Silicon port (`arm64/`):** any Apple Silicon Mac, `clang` (integrated assembler), and `ld` from the Xcode command line tools. No other dependencies: the binary issues Darwin BSD syscalls directly (`svc #0x80`) and links only against `libSystem` for `pthread_create`/`pthread_join`/`nanosleep`.
 
 ---
 
@@ -194,6 +239,7 @@ Every phase is built on the same engineering rules: no runtime libraries, determ
 - **Phase 1 verification:** All math/SIMD kernels pass unit tests within `1e-7..1e-6` (`init_rope_freqs` FP64 `< 5e-14`) for both `FAST_Q8=1` and `FAST_Q8=0` across v1 FP32 and v2 FP16 scale formats. `FAST_Q8=1` matches PyTorch FP32 `Qwen3-0.6B` with `cosine = 0.9996517` and **64/64 exact greedy tokens** (`FAST_Q8=0` matches the Python Q8_0 reference with `cosine = 1.000000000`). Bit-exact deterministic from `1T` to `40T`.
 - **Phase 2 verification:** **100% token-exact and byte-for-byte identical** to Phase 1 across 5 test prompts (English, Russian UTF-8, arithmetic, `--think` mode), multi-turn KV-cache recall + `/clear`, and across `1..32` KVM vCPUs (`134.9 tok/s` at 16 vCPUs). Verified on both QEMU KVM (AMD EPYC 7642) and a real Proxmox VE VM (Intel Xeon E5-2670 v3, 0 GB disk, BIOS GRUB ISO).
 - **Phase 3 verification:** Verified against PyTorch FP32 CPU on all **21 parameter tensors** (`worst max_abs_diff = 3.35e-8`, `min cosine_sim = 1.0000000000`), 10-step AdamW + cosine LR + grad-clip trajectory (`max_loss_diff = 4.77e-7`), and bit-exact determinism across `1T`, `8T`, and `16T`.
+- **Apple Silicon (`arm64/`) verification:** all NEON kernels pass the same `scripts/test_math.py` driver for both `FAST_Q8` modes; the standalone softmax harness checks `n = 1/5/12` against NumPy (`max err 1.2e-7`). End-to-end against the NumPy `.asmbin` reference: `FAST_Q8=0` matches with `max_abs = 1.7e-5`, `cosine = 1.000000000`; `FAST_Q8=1` with `cosine = 0.9997` (INT8 activation-quantization noise) — **16/16 exact greedy tokens** in both modes. Token-ID loading, head-major KV scatter, and GQA head→kv-head mapping are stage-by-stage verified via `-DDBG_STAGE` forward-pass dumps (`scripts/dbg_stages.py`). Outputs are **byte-for-byte identical** across `1/4/8/16/24` threads in both modes.
 
 See each project's README for full tables, memory layouts, and reproduction steps:
 - [01-qwen3-inference/README.md](01-qwen3-inference/README.md)

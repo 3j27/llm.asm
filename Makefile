@@ -1,6 +1,7 @@
 NASM    := nasm
 LD      := ld
 OBJCOPY := objcopy
+CC      := clang
 
 LDFLAGS := --gc-sections -s -z noexecstack -z noseparate-code
 BUILD   := build
@@ -76,7 +77,7 @@ TRAIN_OBJS := \
 	$(TRAIN_BUILD)/tui.o \
 	$(TRAIN_BUILD)/main.o
 
-.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all clean
+.PHONY: all inference test-math check os os-check os-iso os-run train train-check check-all arm64 arm64-f0 arm64-check clean
 
 all: inference $(TEST) os train
 
@@ -174,7 +175,92 @@ train-check: $(TRAIN_TARGET)
 	readelf -S $(TRAIN_TARGET)
 	wc -l $(P3_DIR)/*.asm $(P3_DIR)/*.inc
 
-check-all: check os-check train-check
+# --- ARM64 (Apple Silicon) port: pure assembly, GAS syntax via clang ---
+# Mach-O objects assembled with clang's integrated assembler; raw Darwin
+# BSD syscalls (svc #0x80) + pthread_create/join/nanosleep from libSystem.
+A64_DIR     := arm64
+A64_TARGET  := $(BUILD)/asm-llm-arm64
+A64_TEST    := $(BUILD)/test_math-arm64
+A64_F0_DIR  := $(BUILD)/f0
+A64_F0      := $(A64_F0_DIR)/asm-llm-arm64
+A64_MACOS   := 13.0
+A64_CPU     := apple-m1
+A64_SDK     := $(shell xcrun --show-sdk-path)
+A64_DBGFLAG := $(if $(DBG_STAGE),-DDBG_STAGE=1,)
+A64_ASFLAGS := -x assembler-with-cpp -target arm64-apple-macos$(A64_MACOS) \
+               -mcpu=$(A64_CPU) -DFAST_Q8=$(FAST_Q8) $(A64_DBGFLAG) -I$(A64_DIR)/
+A64_LDFLAGS := -arch arm64 -e _main -lSystem -syslibroot "$(A64_SDK)" \
+               -platform_version macos $(A64_MACOS) $(A64_MACOS)
+
+A64_OBJS := \
+	$(BUILD)/syscalls-arm64.o \
+	$(BUILD)/math-arm64.o \
+	$(BUILD)/matmul-arm64.o \
+	$(BUILD)/threads-arm64.o \
+	$(BUILD)/tokenizer-arm64.o \
+	$(BUILD)/transformer-arm64.o \
+	$(BUILD)/main-arm64.o
+
+A64_TEST_OBJS := \
+	$(BUILD)/syscalls-arm64.o \
+	$(BUILD)/math-arm64.o \
+	$(BUILD)/matmul-arm64.o \
+	$(BUILD)/test_math-arm64.o
+
+# FAST_Q8=0 (legacy exact-FP32) variant lives under build/f0 (own objects:
+# the .if FAST_Q8 branches differ, objects must not be mixed across modes)
+A64_F0_OBJS := \
+	$(A64_F0_DIR)/syscalls-arm64.o \
+	$(A64_F0_DIR)/math-arm64.o \
+	$(A64_F0_DIR)/matmul-arm64.o \
+	$(A64_F0_DIR)/threads-arm64.o \
+	$(A64_F0_DIR)/tokenizer-arm64.o \
+	$(A64_F0_DIR)/transformer-arm64.o \
+	$(A64_F0_DIR)/main-arm64.o
+
+A64_STAMP := $(BUILD)/.arm64_fast_q8_$(FAST_Q8)
+
+arm64: $(A64_TARGET) $(A64_TEST)
+
+arm64-f0: $(A64_F0)
+
+$(A64_STAMP): | $(BUILD)
+	rm -f $(BUILD)/.arm64_fast_q8_* && touch $@
+
+$(A64_F0_DIR):
+	mkdir -p $(A64_F0_DIR)
+
+$(BUILD)/%-arm64.o: $(A64_DIR)/%.s $(A64_DIR)/constants.inc $(A64_STAMP) | $(BUILD)
+	$(CC) $(A64_ASFLAGS) -c $< -o $@
+
+$(A64_F0_DIR)/%-arm64.o: $(A64_DIR)/%.s $(A64_DIR)/constants.inc | $(A64_F0_DIR)
+	$(CC) -x assembler-with-cpp -target arm64-apple-macos$(A64_MACOS) -mcpu=$(A64_CPU) \
+		-DFAST_Q8=0 -I$(A64_DIR)/ -c $< -o $@
+
+$(A64_TARGET): $(A64_OBJS)
+	$(LD) $(A64_LDFLAGS) $(A64_OBJS) -o $@
+
+$(A64_TEST): $(A64_TEST_OBJS)
+	$(LD) $(A64_LDFLAGS) $(A64_TEST_OBJS) -o $@
+
+$(A64_F0): $(A64_F0_OBJS)
+	$(LD) $(A64_LDFLAGS) $(A64_F0_OBJS) -o $@
+
+$(A64_F0_DIR)/test_math-arm64: $(A64_F0_DIR)/syscalls-arm64.o $(A64_F0_DIR)/math-arm64.o $(A64_F0_DIR)/matmul-arm64.o $(A64_F0_DIR)/test_math-arm64.o
+	$(LD) $(A64_LDFLAGS) $^ -o $@
+
+# Standalone softmax edge-case harness (n = 1, 5, 12 vs NumPy; see README)
+$(BUILD)/test_softmax-arm64: $(BUILD)/syscalls-arm64.o $(BUILD)/math-arm64.o $(BUILD)/test_softmax-arm64.o
+	$(LD) $(A64_LDFLAGS) $^ -o $@
+
+arm64-check: $(A64_TARGET) $(A64_TEST) $(A64_F0) $(A64_F0_DIR)/test_math-arm64 $(BUILD)/test_softmax-arm64
+	ls -la $(A64_TARGET) $(A64_TEST) $(A64_F0)
+	file $(A64_TARGET)
+	python3 scripts/test_math.py $(A64_TEST)
+	python3 scripts/test_math.py $(A64_F0_DIR)/test_math-arm64
+	wc -l $(A64_DIR)/*.s $(A64_DIR)/*.inc
+
+check-all: check os-check train-check arm64-check
 
 clean:
 	rm -rf $(BUILD)
